@@ -7,7 +7,8 @@ export const ARTEN = ['v', 'g']; // v = Video erkennen, g = selbst gebärden
 export const PUNKTE = 2;
 export const TAGESZIEL = 5;
 
-export const neuerStand = () => ({ version: 1, karten: {}, tage: {}, punkte: 0, haupt: {}, neuProTag: 10, gesichert: null });
+export const neuerStand = () => ({ version: 1, karten: {}, tage: {}, punkte: 0, haupt: {}, neuProTag: 10, gesichert: null,
+  letzte: {}, ziel: { datum: '2027-01-17', gesamt: 1027 } });
 
 export function tag(datum) {
   const z = n => String(n).padStart(2, '0');
@@ -20,7 +21,25 @@ export function plusTage(datum, n) {
 }
 export const karte = (stand, wort, art) => stand.karten[`${wort.id}|${art}`];
 export const begonnen = (stand, wort) => ARTEN.some(a => karte(stand, wort, a));
-export const sitzt = (stand, wort) => ARTEN.every(a => karte(stand, wort, a)?.stability >= 7);
+
+/** Sicher ist eine Richtung, wenn die letzte Bewertung „Sitzt“ war. */
+export function sicherIn(stand, wort, art) {
+  const stufe = stand.letzte[`${wort.id}|${art}`];
+  if (stufe) return stufe === 3;
+  // Lernstand aus der ersten Fassung: Dort wurde die Bewertung nicht gemerkt, also vorsichtig aus dem Lernplan ableiten.
+  const k = karte(stand, wort, art);
+  return !!k && k.stability >= (k.reps === 1 ? 2 : 4);
+}
+export const sicher = (stand, wort) => begonnen(stand, wort) && ARTEN.every(a => sicherIn(stand, wort, a));
+export const merkeBewertung = (stand, wort, art, stufe) => { stand.letzte[`${wort.id}|${art}`] = stufe; };
+export function zaehle(stand, woerter) {
+  const z = { gesamt: woerter.length, sicher: 0, unsicher: 0, neu: 0 };
+  for (const w of woerter) z[!begonnen(stand, w) ? 'neu' : sicher(stand, w) ? 'sicher' : 'unsicher']++;
+  return z;
+}
+/** Freies Üben: nur Gelerntes, auf Wunsch nur, was in der geübten Richtung noch unsicher ist. */
+export const freieWoerter = (stand, woerter, typ, nurUnsichere) => woerter.filter(w => begonnen(stand, w)
+  && (!nurUnsichere || !(ARTEN.includes(typ) ? sicherIn(stand, w, typ) : sicher(stand, w))));
 const istFaellig = (k, jetzt) => tag(new Date(k.due)) <= tag(jetzt);
 
 function heute(stand, jetzt) {
@@ -42,6 +61,7 @@ export function bewerte(stand, wort, art, stufe, jetzt) {
   const alt = karte(stand, wort, art) ?? createEmptyCard(jetzt);
   const neu = planer.next(alt, jetzt, NOTE[stufe]).card;
   stand.karten[`${wort.id}|${art}`] = JSON.parse(JSON.stringify(neu));
+  merkeBewertung(stand, wort, art, stufe);
 }
 
 /** Im Schnelltest gekonnt: in beiden Richtungen nach einer Woche zur Kontrolle. */
@@ -52,6 +72,7 @@ export function alsBekannt(stand, wort, jetzt) {
       ...createEmptyCard(jetzt), due: plusTage(jetzt, 7), stability: 7, difficulty: 5,
       scheduled_days: 7, reps: 1, state: State.Review, last_review: jetzt,
     }));
+    merkeBewertung(stand, wort, art, 3);
   }
   return true;
 }
@@ -80,6 +101,20 @@ export function tagesplan(stand, woerter, jetzt) {
   return { wdh, neu: woerter.filter(w => !begonnen(stand, w)).slice(0, frei) };
 }
 
+/** Tempo bis zum Zieldatum, der Zieltag zählt mit. Der Tageswert bleibt über den Tag gleich und passt sich morgen neu an. */
+export function zielplan(stand, woerter, jetzt) {
+  const { datum, gesamt } = stand.ziel;
+  if (!datum) return null;
+  const mittag = d => new Date(`${d}T12:00:00`);
+  const tage = Math.round((mittag(datum) - mittag(tag(jetzt))) / 864e5) + 1;
+  const alle = Math.max(gesamt, woerter.length);
+  const gelernt = new Set(Object.keys(stand.karten).map(k => k.slice(0, k.lastIndexOf('|')))).size;
+  const heuteNeu = stand.tage[tag(jetzt)]?.neu.length ?? 0;
+  const rest = Math.max(0, alle - gelernt);
+  const proTag = tage > 0 ? Math.ceil((rest + heuteNeu) / tage) : 0;
+  return { datum, tage, alle, gelernt, rest, proTag, heuteNeu, nochHeute: Math.min(rest, Math.max(0, proTag - heuteNeu)) };
+}
+
 /** Reihenfolge einer Runde: erst Wiederholungen, dann Neues in kleinen Gruppen. */
 export function baueRunde({ wdh = [], neu = [] }, zufall = Math.random) {
   const schritte = mische(wdh, zufall);
@@ -93,8 +128,12 @@ export function baueRunde({ wdh = [], neu = [] }, zufall = Math.random) {
 }
 
 export function quizAntworten(wort, woerter, zufall = Math.random) {
-  const andere = [...new Set(woerter.map(w => w.deutsch))].filter(d => d !== wort.deutsch);
-  return mische([wort.deutsch, ...mische(andere, zufall).slice(0, 3)], zufall);
+  // Fast Gleichbedeutendes wäre als falsche Antwort unfair. Bei Lektionen wie Zahlen kommen die Antworten aus derselben Gruppe.
+  const passt = w => w.deutsch !== wort.deutsch && !wort.aehnlich?.includes(w.deutsch);
+  const nah = woerter.filter(w => passt(w) && wort.quiz && w.quiz === wort.quiz).map(w => w.deutsch);
+  const rest = woerter.filter(w => passt(w) && !nah.includes(w.deutsch)).map(w => w.deutsch);
+  const falsche = [...new Set([...mische(nah, zufall), ...mische(rest, zufall)])].slice(0, 3);
+  return mische([wort.deutsch, ...falsche], zufall);
 }
 
 export const lerntag = (stand, datum) => (stand.tage[tag(datum)]?.geuebt.length ?? 0) >= TAGESZIEL;
@@ -139,6 +178,15 @@ export function sicherungFaellig(stand, jetzt) {
   return tag(plusTage(jetzt, -7)) >= seit;
 }
 
+/** Gibt ein gültiges Ziel zurück oder null. Ein leeres Datum heißt: kein Ziel. */
+export function pruefeZiel(z) {
+  if (!z || typeof z !== 'object') return null;
+  const gesamt = Number(z.gesamt);
+  if (!Number.isInteger(gesamt) || gesamt < 1 || gesamt > 9999) return null;
+  if (z.datum && !(/^\d{4}-\d\d-\d\d$/.test(z.datum) && !isNaN(new Date(`${z.datum}T12:00:00`)))) return null;
+  return { datum: z.datum || '', gesamt };
+}
+
 export function pruefeSicherung(daten) {
   const s = daten?.stand;
   const objekt = x => x && typeof x === 'object' && !Array.isArray(x);
@@ -148,6 +196,7 @@ export function pruefeSicherung(daten) {
     || !Object.values(s.karten).every(k => Number.isFinite(k?.stability) && !isNaN(new Date(k.due)))) {
     throw new Error('Das ist keine Sicherung aus dieser App.');
   }
-  const n = Number(s.neuProTag);
-  return { ...neuerStand(), ...s, neuProTag: n >= 0 && n <= 50 ? n : 10 };
+  const n = Number(s.neuProTag), leer = neuerStand();
+  return { ...leer, ...s, neuProTag: n >= 0 && n <= 50 ? n : 10,
+    letzte: objekt(s.letzte) ? s.letzte : leer.letzte, ziel: pruefeZiel(s.ziel) ?? leer.ziel };
 }

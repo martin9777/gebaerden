@@ -27,8 +27,10 @@ async function tx(namen, modus, tu) {
 
 export const ladeStand = () => tx('werte', 'readonly', t => warte(t.objectStore('werte').get('stand')));
 export const speichereStand = stand => tx('werte', 'readwrite', t => { t.objectStore('werte').put(stand, 'stand'); });
+const KURSE = ['DGS 1', 'LernSax', 'DGS 2', 'DGS 3']; // Reihenfolge im Lernpfad
+const rang = p => (KURSE.indexOf(p.kurs) + 1) || 99;
 export const ladePakete = async () => (await tx('pakete', 'readonly', t => warte(t.objectStore('pakete').getAll())))
-  .sort((a, b) => a.kurs.localeCompare(b.kurs) || a.nr - b.nr);
+  .sort((a, b) => rang(a) - rang(b) || a.kurs.localeCompare(b.kurs) || a.nr - b.nr);
 export const ladeVideo = schluessel => tx('videos', 'readonly', t => warte(t.objectStore('videos').get(schluessel)));
 
 async function raeumeAuf(id, behalten) {
@@ -42,6 +44,19 @@ async function raeumeAuf(id, behalten) {
 export async function loeschePaket(id) {
   await tx('pakete', 'readwrite', t => { t.objectStore('pakete').delete(id); });
   await raeumeAuf(id);
+}
+
+/** Ein Sammelpaket enthält mehrere Pakete hintereinander. Gibt die einzelnen Pakete als Dateiabschnitte zurück. */
+export async function teilePaket(datei) {
+  const kopf = new DataView(await datei.slice(0, 12).arrayBuffer());
+  if (kopf.byteLength < 12 || new TextDecoder().decode(new Uint8Array(kopf.buffer, 0, 8)) !== 'DGSSAM01') return [datei];
+  const anfang = 12 + kopf.getUint32(8, true);
+  const laengen = JSON.parse(new TextDecoder().decode(await datei.slice(12, anfang).arrayBuffer()));
+  if (datei.size !== anfang + laengen.reduce((a, b) => a + b, 0)) {
+    throw new Error('Das Paket ist unvollständig. Lade es bitte noch einmal vom Laptop.');
+  }
+  let von = anfang;
+  return laengen.map(n => datei.slice(von, von += n));
 }
 
 /** Liest ein Paket Video für Video ein. Erst ganz am Ende wird es sichtbar. */
